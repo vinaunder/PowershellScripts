@@ -1,30 +1,34 @@
 <#
 .SYNOPSIS
-    Importa pacotes npm para um feed do Azure DevOps Artifacts.
-    Para cada pacote verifica se name@version ja existe no feed; se nao existir, faz npm publish.
+    Imports npm packages into an Azure DevOps Artifacts feed.
+    For each package it checks whether name@version already exists in the feed; if not, it runs npm publish.
 
-.MODOS
-    1) -Folder       : publica todos os .tgz de uma pasta (use -Recurse para subpastas)
-    2) -PackageLock  : le um package-lock.json (v1, v2 ou v3), baixa cada pacote com npm pack
-                       a partir do registry de origem e publica no feed
-    3) -TgzPath      : publica um ou mais .tgz informados diretamente
+.DESCRIPTION
+    Modes:
+    1) -Folder       : publishes every .tgz in a folder (use -Recurse for subfolders)
+    2) -PackageLock  : reads a package-lock.json (v1, v2 or v3), downloads each package with npm pack
+                       from the source registry and publishes it to the feed
+    3) -TgzPath      : publishes one or more .tgz files given directly
 
-.EXEMPLOS
-    $feed = "https://pkgs.dev.azure.com/MinhaOrg/MeuProjeto/_packaging/MeuFeed/npm/registry/"
+    Every npm command runs with --no-provenance and --registry=<url>.
+    Authentication comes from your existing .npmrc.
+
+.EXAMPLE
+    $feed = "https://pkgs.dev.azure.com/MyOrg/MyProject/_packaging/MyFeed/npm/registry/"
 
     .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -Folder C:\libs -Recurse
     .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -PackageLock .\package-lock.json
-    .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -TgzPath C:\libs\minha-lib-1.2.3.tgz
+    .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -TgzPath C:\libs\my-lib-1.2.3.tgz
 
-    # package-lock baixando de outro registry de origem (padrao: https://registry.npmjs.org/):
+    # package-lock downloading from another source registry (default: https://registry.npmjs.org/):
     .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -PackageLock .\package-lock.json -SourceRegistry https://registry.npmjs.org/
 
-    # Simulacao (nao publica nada):
+    # Dry run (publishes nothing):
     .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -PackageLock .\package-lock.json -WhatIf
 #>
 [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Tgz')]
 param(
-    # URL do SEU feed (destino), ex: https://pkgs.dev.azure.com/Org/Proj/_packaging/Feed/npm/registry/
+    # URL of YOUR feed (target), e.g.: https://pkgs.dev.azure.com/Org/Proj/_packaging/Feed/npm/registry/
     [Parameter(Mandatory)]
     [Alias('Registry')]
     [string]$TargetRegistry,
@@ -39,21 +43,21 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Lock')]
     [string]$PackageLock,
 
-    # Registry de ORIGEM de onde os pacotes do package-lock serao baixados (padrao: npmjs)
+    # SOURCE registry the package-lock packages are downloaded from (default: npmjs)
     [Parameter(ParameterSetName = 'Lock')]
     [string]$SourceRegistry = 'https://registry.npmjs.org/',
 
-    # Incluir dependencias "dev": true do package-lock (padrao: sim)
+    # Skip "dev": true dependencies from the package-lock (default: include them)
     [Parameter(ParameterSetName = 'Lock')]
     [switch]$ExcludeDev,
 
     [Parameter(Mandatory, ParameterSetName = 'Tgz')]
     [string[]]$TgzPath,
 
-    # Tag usada em versoes prerelease (ex: 1.0.0-beta.1); o npm exige --tag nesses casos
+    # Tag used for prerelease versions (e.g. 1.0.0-beta.1); npm requires --tag for them
     [string]$PrereleaseTag = 'prerelease',
 
-    # Tempo maximo (segundos) para cada comando npm antes de desistir
+    # Max time (seconds) for each npm command before giving up
     [int]$NpmTimeoutSec = 300
 )
 
@@ -64,20 +68,20 @@ if (-not $SourceRegistry.EndsWith('/')) { $SourceRegistry += '/' }
 $workDir = Join-Path ([IO.Path]::GetTempPath()) ("npm-import-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $workDir | Out-Null
 
-$stats = [ordered]@{ Publicados = 0; JaExistiam = 0; Falhas = 0 }
+$stats = [ordered]@{ Published = 0; AlreadyExisted = 0; Failed = 0 }
 $failures = New-Object System.Collections.Generic.List[string]
 
 #region Helpers ---------------------------------------------------------------
 
 function Write-Step {
-    # Mostra cada passo com horario, para saber onde o processo esta
+    # Prints each step with a timestamp, to see where the process is
     param([string]$Message)
     Write-Host ("     [{0:HH:mm:ss}] {1}" -f (Get-Date), $Message) -ForegroundColor DarkGray
 }
 
 function Resolve-NpmLauncher {
-    # Chama o npm direto pelo node (npm-cli.js), sem passar pelo npm.ps1 / npm.cmd.
-    # O npm.ps1 pode travar quando a saida e redirecionada dentro de um script.
+    # Runs npm directly through node (npm-cli.js), bypassing npm.ps1 / npm.cmd.
+    # npm.ps1 can hang when its output is redirected inside a script.
     $cmd = Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd) {
         $dir  = Split-Path $cmd.Source
@@ -92,7 +96,7 @@ function Resolve-NpmLauncher {
     }
     $npm = Get-Command npm -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($npm) { return @{ File = $npm.Source; Prefix = @() } }
-    throw 'npm nao encontrado no PATH.'
+    throw 'npm not found in PATH.'
 }
 
 function ConvertTo-ArgString {
@@ -110,10 +114,10 @@ function Invoke-Npm {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $script:NpmLauncher.File
     $psi.Arguments = ConvertTo-ArgString (@($script:NpmLauncher.Prefix) + $Arguments)
-    $psi.WorkingDirectory = (Get-Location).ProviderPath     # para achar o .npmrc do projeto
+    $psi.WorkingDirectory = (Get-Location).ProviderPath     # so the project .npmrc is found
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
-    $psi.RedirectStandardInput = $true                      # sem stdin: um prompt nao trava o script
+    $psi.RedirectStandardInput = $true                      # no stdin: a prompt cannot hang the script
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.EnvironmentVariables['NO_UPDATE_NOTIFIER'] = '1'
@@ -127,18 +131,18 @@ function Invoke-Npm {
 
     if (-not $proc.WaitForExit($NpmTimeoutSec * 1000)) {
         try { $proc.Kill() } catch { }
-        Write-Step "TIMEOUT depois de $NpmTimeoutSec s"
-        return [pscustomobject]@{ ExitCode = -1; Output = "Timeout de $NpmTimeoutSec s: npm $($Arguments -join ' ')" }
+        Write-Step "TIMEOUT after $NpmTimeoutSec s"
+        return [pscustomobject]@{ ExitCode = -1; Output = "Timeout of $NpmTimeoutSec s: npm $($Arguments -join ' ')" }
     }
     $proc.WaitForExit()
     $output = ($outTask.Result + "`n" + $errTask.Result).Trim()
-    Write-Step ("terminou em {0:N1}s (exit {1})" -f $sw.Elapsed.TotalSeconds, $proc.ExitCode)
+    Write-Step ("finished in {0:N1}s (exit {1})" -f $sw.Elapsed.TotalSeconds, $proc.ExitCode)
     [pscustomobject]@{ ExitCode = $proc.ExitCode; Output = $output }
 }
 
 function Get-ScopeArgs {
-    # Forca o registry tambem para pacotes com escopo (@scope/x), ignorando
-    # mapeamentos "@scope:registry=..." que existam no seu .npmrc
+    # Forces the registry for scoped packages too (@scope/x), overriding
+    # any "@scope:registry=..." mappings in your .npmrc
     param([string]$Name, [string]$Url)
     if ($Name -match '^(@[^/]+)/') { return @("--$($Matches[1]):registry=$Url") }
     @()
@@ -146,7 +150,7 @@ function Get-ScopeArgs {
 
 function Get-CommonArgs {
     param([string]$Name)
-    # Todo comando npm leva --no-provenance e --registry=
+    # Every npm command gets --no-provenance and --registry=
     $a = @('--no-provenance', "--registry=$TargetRegistry") + (Get-ScopeArgs $Name $TargetRegistry)
     $a
 }
@@ -156,22 +160,22 @@ function Test-PackageExists {
     $r = Invoke-Npm (@('view', "$Name@$Version", 'version', '--json') + (Get-CommonArgs $Name))
     if ($r.ExitCode -eq 0 -and $r.Output.Trim()) { return $true }
     if ($r.Output -match 'E404|404 Not Found|is not in this registry|No match found') { return $false }
-    if ($r.ExitCode -eq 0) { return $false }      # versao inexistente: saida vazia
-    throw "Erro ao consultar $Name@$Version no feed:`n$($r.Output)"
+    if ($r.ExitCode -eq 0) { return $false }      # version not found: empty output
+    throw "Error checking $Name@$Version in the feed:`n$($r.Output)"
 }
 
 function Get-TgzManifest {
-    # Le name/version do package.json dentro do .tgz (pasta raiz nem sempre se chama "package")
+    # Reads name/version from the package.json inside the .tgz (root folder is not always "package")
     param([string]$Tgz)
     $list = & tar -tzf $Tgz 2>$null
-    if ($LASTEXITCODE -ne 0) { throw "Nao foi possivel ler o arquivo $Tgz" }
+    if ($LASTEXITCODE -ne 0) { throw "Could not read file $Tgz" }
     $entry = $list | Where-Object { $_ -match '^[^/]+/package\.json$' } | Select-Object -First 1
-    if (-not $entry) { throw "package.json nao encontrado em $Tgz" }
+    if (-not $entry) { throw "package.json not found in $Tgz" }
 
     $dest = Join-Path $workDir ("x-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dest | Out-Null
     & tar -xzf $Tgz -C $dest $entry 2>$null
-    if ($LASTEXITCODE -ne 0) { throw "Falha ao extrair package.json de $Tgz" }
+    if ($LASTEXITCODE -ne 0) { throw "Failed to extract package.json from $Tgz" }
     $json = Get-Content (Join-Path $dest $entry) -Raw | ConvertFrom-Json
     Remove-Item $dest -Recurse -Force
     [pscustomobject]@{ Name = $json.name; Version = $json.version }
@@ -182,21 +186,21 @@ function Publish-Tgz {
     $npmArgs = @('publish', $Tgz) + (Get-CommonArgs $Name)
     if ($Version -match '-') { $npmArgs += @('--tag', $PrereleaseTag) }
 
-    Write-Step "publicando $Name@$Version"
+    Write-Step "publishing $Name@$Version"
     if (-not $PSCmdlet.ShouldProcess("$Name@$Version", 'npm publish')) { return }
     $r = Invoke-Npm $npmArgs
     if ($r.ExitCode -eq 0) {
-        Write-Host "  [PUBLICADO] $Name@$Version" -ForegroundColor Green
-        $script:stats.Publicados++
+        Write-Host "  [PUBLISHED] $Name@$Version" -ForegroundColor Green
+        $script:stats.Published++
     }
     elseif ($r.Output -match 'E409|409 Conflict|cannot publish over|previously published') {
-        Write-Host "  [JA EXISTE] $Name@$Version (409)" -ForegroundColor DarkYellow
-        $script:stats.JaExistiam++
+        Write-Host "  [EXISTS]    $Name@$Version (409)" -ForegroundColor DarkYellow
+        $script:stats.AlreadyExisted++
     }
     else {
-        Write-Host "  [FALHA]     $Name@$Version" -ForegroundColor Red
+        Write-Host "  [FAILED]    $Name@$Version" -ForegroundColor Red
         Write-Host ($r.Output -split "`n" | Select-Object -Last 8 | Out-String) -ForegroundColor DarkRed
-        $script:stats.Falhas++
+        $script:stats.Failed++
         $script:failures.Add("$Name@$Version")
     }
 }
@@ -205,25 +209,25 @@ function Import-Tgz {
     param([string]$Tgz)
     try {
         Write-Host "-> $([IO.Path]::GetFileName($Tgz))"
-        Write-Step 'lendo package.json de dentro do .tgz (tar)'
+        Write-Step 'reading package.json from the .tgz (tar)'
         $m = Get-TgzManifest $Tgz
-        Write-Step "pacote: $($m.Name)@$($m.Version) - verificando se ja existe no feed"
+        Write-Step "package: $($m.Name)@$($m.Version) - checking if it already exists in the feed"
         if (Test-PackageExists $m.Name $m.Version) {
-            Write-Host "  [JA EXISTE] $($m.Name)@$($m.Version)" -ForegroundColor DarkYellow
-            $script:stats.JaExistiam++
+            Write-Host "  [EXISTS]    $($m.Name)@$($m.Version)" -ForegroundColor DarkYellow
+            $script:stats.AlreadyExisted++
             return
         }
         Publish-Tgz -Tgz $Tgz -Name $m.Name -Version $m.Version
     }
     catch {
-        Write-Host "  [FALHA] $Tgz : $($_.Exception.Message)" -ForegroundColor Red
-        $script:stats.Falhas++
+        Write-Host "  [FAILED]    $Tgz : $($_.Exception.Message)" -ForegroundColor Red
+        $script:stats.Failed++
         $script:failures.Add($Tgz)
     }
 }
 
 function Get-LockPackages {
-    # Retorna lista unica de name@version a partir do package-lock (v1, v2, v3)
+    # Returns a unique list of name@version from the package-lock (v1, v2, v3)
     param([string]$Path)
     $lock = Get-Content $Path -Raw | ConvertFrom-Json
     $result = @{}
@@ -232,7 +236,7 @@ function Get-LockPackages {
         # lockfileVersion 2 / 3
         foreach ($p in $lock.packages.PSObject.Properties) {
             $key = $p.Name; $v = $p.Value
-            if ($key -eq '' -or $key -notmatch 'node_modules/') { continue }   # raiz / workspaces
+            if ($key -eq '' -or $key -notmatch 'node_modules/') { continue }   # root / workspaces
             if ($v.link -or $v.inBundle -or -not $v.version) { continue }
             if ($ExcludeDev -and $v.dev) { continue }
             if ($v.resolved -and $v.resolved -notmatch '^https?://') { continue } # file:, git, etc.
@@ -241,7 +245,7 @@ function Get-LockPackages {
         }
     }
     elseif ($lock.dependencies) {
-        # lockfileVersion 1 (dependencias aninhadas)
+        # lockfileVersion 1 (nested dependencies)
         $stack = New-Object System.Collections.Stack
         $stack.Push($lock.dependencies)
         while ($stack.Count) {
@@ -256,47 +260,47 @@ function Get-LockPackages {
             }
         }
     }
-    else { throw "Formato de package-lock nao reconhecido: $Path" }
+    else { throw "Unrecognized package-lock format: $Path" }
 
     $result.Values | Sort-Object Name, Version
 }
 
 #endregion
 
-#region Execucao --------------------------------------------------------------
+#region Main ------------------------------------------------------------------
 
 try {
     $script:NpmLauncher = Resolve-NpmLauncher
     Write-Host "npm via: $($script:NpmLauncher.File) $($script:NpmLauncher.Prefix)" -ForegroundColor DarkGray
-    if (-not (Get-Command tar -ErrorAction SilentlyContinue)) { throw 'tar nao encontrado no PATH.' }
+    if (-not (Get-Command tar -ErrorAction SilentlyContinue)) { throw 'tar not found in PATH.' }
 
-    Write-Host "Feed destino : $TargetRegistry" -ForegroundColor Cyan
-    if ($PSCmdlet.ParameterSetName -eq 'Lock') { Write-Host "Origem (pack): $SourceRegistry" -ForegroundColor Cyan }
+    Write-Host "Target feed    : $TargetRegistry" -ForegroundColor Cyan
+    if ($PSCmdlet.ParameterSetName -eq 'Lock') { Write-Host "Source (pack)  : $SourceRegistry" -ForegroundColor Cyan }
     Write-Host ""
 
     switch ($PSCmdlet.ParameterSetName) {
 
         'Folder' {
-            if (-not (Test-Path $Folder -PathType Container)) { throw "Pasta nao encontrada: $Folder" }
+            if (-not (Test-Path $Folder -PathType Container)) { throw "Folder not found: $Folder" }
             $files = Get-ChildItem -Path $Folder -Filter *.tgz -File -Recurse:$Recurse
-            Write-Host "$($files.Count) arquivo(s) .tgz encontrados em $Folder`n"
+            Write-Host "$($files.Count) .tgz file(s) found in $Folder`n"
             foreach ($f in $files) { Import-Tgz $f.FullName }
         }
 
         'Tgz' {
             foreach ($t in $TgzPath) {
                 if (-not (Test-Path $t -PathType Leaf)) {
-                    Write-Host "[FALHA] Arquivo nao encontrado: $t" -ForegroundColor Red
-                    $stats.Falhas++; $failures.Add($t); continue
+                    Write-Host "[FAILED] File not found: $t" -ForegroundColor Red
+                    $stats.Failed++; $failures.Add($t); continue
                 }
                 Import-Tgz (Resolve-Path $t).Path
             }
         }
 
         'Lock' {
-            if (-not (Test-Path $PackageLock -PathType Leaf)) { throw "Arquivo nao encontrado: $PackageLock" }
+            if (-not (Test-Path $PackageLock -PathType Leaf)) { throw "File not found: $PackageLock" }
             $pkgs = @(Get-LockPackages $PackageLock)
-            Write-Host "$($pkgs.Count) pacote(s) unicos no package-lock`n"
+            Write-Host "$($pkgs.Count) unique package(s) in the package-lock`n"
             $packDir = Join-Path $workDir 'pack'
             New-Item -ItemType Directory -Path $packDir | Out-Null
 
@@ -305,18 +309,18 @@ try {
                 $i++
                 Write-Host "-> [$i/$($pkgs.Count)] $($p.Name)@$($p.Version)"
                 try {
-                    Write-Step 'verificando se ja existe no feed'
+                    Write-Step 'checking if it already exists in the feed'
                     if (Test-PackageExists $p.Name $p.Version) {
-                        Write-Host "  [JA EXISTE] $($p.Name)@$($p.Version)" -ForegroundColor DarkYellow
-                        $stats.JaExistiam++
+                        Write-Host "  [EXISTS]    $($p.Name)@$($p.Version)" -ForegroundColor DarkYellow
+                        $stats.AlreadyExisted++
                         continue
                     }
-                    Write-Step "nao existe - baixando de $SourceRegistry"
-                    # Baixa o .tgz do registry de ORIGEM (SourceRegistry), inclusive para @scope
+                    Write-Step "not found - downloading from $SourceRegistry"
+                    # Downloads the .tgz from the SOURCE registry (SourceRegistry), @scope included
                     $r = Invoke-Npm (@('pack', "$($p.Name)@$($p.Version)", '--json',
                                       '--pack-destination', $packDir, '--no-provenance', "--registry=$SourceRegistry") +
                                      (Get-ScopeArgs $p.Name $SourceRegistry))
-                    if ($r.ExitCode -ne 0) { throw "npm pack falhou:`n$($r.Output)" }
+                    if ($r.ExitCode -ne 0) { throw "npm pack failed:`n$($r.Output)" }
                     $jsonStart = $r.Output.IndexOf('[')
                     $fileName = ($r.Output.Substring($jsonStart) | ConvertFrom-Json)[0].filename
                     $tgz = Join-Path $packDir $fileName
@@ -325,8 +329,8 @@ try {
                     Remove-Item $tgz -Force -ErrorAction SilentlyContinue
                 }
                 catch {
-                    Write-Host "  [FALHA] $($p.Name)@$($p.Version): $($_.Exception.Message)" -ForegroundColor Red
-                    $stats.Falhas++
+                    Write-Host "  [FAILED]    $($p.Name)@$($p.Version): $($_.Exception.Message)" -ForegroundColor Red
+                    $stats.Failed++
                     $failures.Add("$($p.Name)@$($p.Version)")
                 }
             }
@@ -337,10 +341,10 @@ finally {
     Remove-Item $workDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host "`n===== Resumo =====" -ForegroundColor Cyan
-$stats.GetEnumerator() | ForEach-Object { Write-Host ("{0,-12}: {1}" -f $_.Key, $_.Value) }
+Write-Host "`n===== Summary =====" -ForegroundColor Cyan
+$stats.GetEnumerator() | ForEach-Object { Write-Host ("{0,-15}: {1}" -f $_.Key, $_.Value) }
 if ($failures.Count) {
-    Write-Host "`nFalhas:" -ForegroundColor Red
+    Write-Host "`nFailures:" -ForegroundColor Red
     $failures | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
     exit 1
 }
