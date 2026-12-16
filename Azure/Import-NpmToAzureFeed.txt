@@ -16,9 +16,6 @@
     .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -PackageLock .\package-lock.json
     .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -TgzPath C:\libs\minha-lib-1.2.3.tgz
 
-    # Com PAT (escopo Packaging: Read & write), sem precisar de .npmrc configurado:
-    .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -Folder C:\libs -Pat $env:AZDO_PAT
-
     # package-lock baixando de outro registry de origem (padrao: https://registry.npmjs.org/):
     .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -PackageLock .\package-lock.json -SourceRegistry https://registry.npmjs.org/
 
@@ -51,9 +48,6 @@ param(
 
     [Parameter(Mandatory, ParameterSetName = 'Tgz')]
     [string[]]$TgzPath,
-
-    # PAT do Azure DevOps. Se omitido, usa a autenticacao do seu .npmrc atual.
-    [string]$Pat,
 
     # Tag usada em versoes prerelease (ex: 1.0.0-beta.1); o npm exige --tag nesses casos
     [string]$PrereleaseTag = 'prerelease'
@@ -89,26 +83,7 @@ function Get-ScopeArgs {
 function Get-CommonArgs {
     param([string]$Name)
     $a = @("--registry=$TargetRegistry") + (Get-ScopeArgs $Name $TargetRegistry)
-    if ($script:UserConfig) { $a += @('--userconfig', $script:UserConfig) }
     $a
-}
-
-function New-TempNpmrc {
-    # Cria um .npmrc temporario com o PAT no formato exigido pelo Azure Artifacts
-    $uri = [Uri]$TargetRegistry
-    $path = $uri.AbsolutePath                         # /Org/Proj/_packaging/Feed/npm/registry/
-    $base = $path -replace 'registry/$', ''           # /Org/Proj/_packaging/Feed/npm/
-    $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Pat))
-    $lines = @("registry=$TargetRegistry", "always-auth=true")
-    foreach ($p in @($path, $base)) {
-        $prefix = "//$($uri.Host)$p"
-        $lines += "${prefix}:username=azdo"
-        $lines += "${prefix}:_password=$b64"
-        $lines += "${prefix}:email=npm@azdo.local"
-    }
-    $file = Join-Path $workDir '.npmrc'
-    Set-Content -Path $file -Value $lines -Encoding ascii
-    $file
 }
 
 function Test-PackageExists {
@@ -225,7 +200,6 @@ function Get-LockPackages {
 try {
     if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { throw 'npm nao encontrado no PATH.' }
     if (-not (Get-Command tar -ErrorAction SilentlyContinue)) { throw 'tar nao encontrado no PATH.' }
-    if ($Pat) { $script:UserConfig = New-TempNpmrc }
 
     Write-Host "Feed destino : $TargetRegistry" -ForegroundColor Cyan
     if ($PSCmdlet.ParameterSetName -eq 'Lock') { Write-Host "Origem (pack): $SourceRegistry" -ForegroundColor Cyan }
