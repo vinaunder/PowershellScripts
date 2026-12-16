@@ -1,0 +1,216 @@
+<#
+.SYNOPSIS
+    Installs and configures a self-hosted Azure Pipelines agent (Windows) for building npm projects.
+
+.DESCRIPTION
+    Steps:
+    1) Checks it is running as Administrator
+    2) Installs Node.js if it is missing (from a local .msi or downloaded from nodejs.org)
+    3) Optionally enables Windows long paths (node_modules can exceed 260 characters)
+    4) Extracts the agent package (local .zip or downloaded)
+    5) Configures the agent unattended with a PAT and installs it as a Windows service
+    6) Prints the detected node/npm versions so they show up as agent capabilities
+
+    Safe to rerun: if the agent is already configured it is skipped, unless -Force is used
+    (then it is removed from the pool and configured again).
+
+.EXAMPLE
+    # Azure DevOps Server (on-prem): the URL is the collection URL
+    .\Install-NpmBuildAgent.ps1 `
+        -ServerUrl "https://myserver/MyCollection" `
+        -Pool "NpmBuild" `
+        -AgentZip "C:\install\vsts-agent-win-x64-4.260.0.zip" `
+        -NodeMsi "C:\install\node-v22.12.0-x64.msi"
+
+.EXAMPLE
+    # Download the agent and Node.js from the internet, run the service as a domain account
+    .\Install-NpmBuildAgent.ps1 -ServerUrl "https://dev.azure.com/myorg" -Pool "NpmBuild" `
+        -AgentVersion 4.260.0 -NodeVersion 22.12.0 `
+        -ServiceAccount "DOMAIN\svc-build" -ServicePassword (Read-Host -AsSecureString)
+
+.NOTES
+    The PAT needs the "Agent Pools (Read & manage)" scope. It is only used to register the agent;
+    the agent then uses its own credentials, so the PAT can expire afterwards.
+    If -Pat is not given, the script asks for it.
+#>
+[CmdletBinding()]
+param(
+    # Azure DevOps Services: https://dev.azure.com/<org>   |   Azure DevOps Server: https://<server>/<collection>
+    [Parameter(Mandatory)]
+    [string]$ServerUrl,
+
+    # Agent pool name (must already exist in Organization/Collection settings > Agent pools)
+    [string]$Pool = 'Default',
+
+    [string]$AgentName = "$env:COMPUTERNAME-npm",
+
+    # Install folder. Keep it short and without spaces.
+    [string]$AgentDir = 'C:\agents\npm',
+
+    # Local agent .zip (recommended on internal networks: use "Download agent" in the Agent pools page)
+    [string]$AgentZip,
+
+    # Used only when -AgentZip is not given
+    [string]$AgentVersion = '4.260.0',
+
+    # PAT with "Agent Pools (Read & manage)". Asked interactively when omitted.
+    [string]$Pat,
+
+    # Windows account the service runs as. Default: NETWORK SERVICE.
+    [string]$ServiceAccount = 'NT AUTHORITY\NETWORK SERVICE',
+    [SecureString]$ServicePassword,
+
+    # Node.js: local .msi or version to download. If neither is given and node is missing, the script stops.
+    [string]$NodeMsi,
+    [string]$NodeVersion,
+
+    # Enable Windows long path support (recommended for node_modules)
+    [switch]$SkipLongPaths,
+
+    # Proxy for the agent, if needed (e.g. http://proxy:8080)
+    [string]$ProxyUrl,
+
+    # Reconfigure an agent that is already configured in -AgentDir
+    [switch]$Force
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'   # makes Invoke-WebRequest much faster in Windows PowerShell 5.1
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+function Write-Step { param([string]$Message) Write-Host ("[{0:HH:mm:ss}] {1}" -f (Get-Date), $Message) -ForegroundColor Cyan }
+function Write-Info { param([string]$Message) Write-Host "           $Message" -ForegroundColor DarkGray }
+
+function ConvertFrom-SecureStringPlain {
+    param([SecureString]$Secure)
+    if (-not $Secure) { return $null }
+    $ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
+    try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
+}
+
+function Update-SessionPath {
+    # Reloads PATH so a freshly installed node/npm is visible in this session
+    $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $env:Path = "$machine;$user"
+}
+
+function Invoke-Agent {
+    # Runs config.cmd and fails if it returns an error. The PAT/password are hidden in the log.
+    param([string[]]$Arguments, [string[]]$Secrets)
+    $shown = ($Arguments | ForEach-Object { if ($Secrets -contains $_) { '***' } else { $_ } }) -join ' '
+    Write-Info "config.cmd $shown"
+    & (Join-Path $AgentDir 'config.cmd') @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "config.cmd failed with exit code $LASTEXITCODE" }
+}
+
+# --- 1. Administrator ---------------------------------------------------------
+Write-Step 'Checking administrator rights'
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Run this script in an elevated PowerShell (Run as Administrator).'
+}
+
+if ($AgentDir -match '\s') { throw "AgentDir must not contain spaces: $AgentDir" }
+$ServerUrl = $ServerUrl.TrimEnd('/')
+
+# --- 2. Node.js ----------------------------------------------------------------
+Write-Step 'Checking Node.js'
+Update-SessionPath
+$node = Get-Command node -ErrorAction SilentlyContinue
+if (-not $node) {
+    if (-not $NodeMsi -and $NodeVersion) {
+        $NodeMsi = Join-Path $env:TEMP "node-v$NodeVersion-x64.msi"
+        $url = "https://nodejs.org/dist/v$NodeVersion/node-v$NodeVersion-x64.msi"
+        Write-Info "Downloading $url"
+        Invoke-WebRequest -Uri $url -OutFile $NodeMsi -UseBasicParsing
+    }
+    if (-not $NodeMsi) {
+        throw 'Node.js is not installed. Pass -NodeMsi <path to .msi> or -NodeVersion <x.y.z>.'
+    }
+    if (-not (Test-Path $NodeMsi)) { throw "Node.js installer not found: $NodeMsi" }
+
+    Write-Info "Installing $NodeMsi"
+    $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$NodeMsi`"", '/qn', '/norestart') -Wait -PassThru
+    if ($p.ExitCode -notin 0, 3010) { throw "Node.js install failed (msiexec exit code $($p.ExitCode))" }
+    Update-SessionPath
+    $node = Get-Command node -ErrorAction SilentlyContinue
+    if (-not $node) { throw 'Node.js was installed but node.exe is still not on PATH.' }
+}
+Write-Info "node $(& node -v)   npm $(& npm.cmd -v)"
+
+# --- 3. Long paths -------------------------------------------------------------
+if (-not $SkipLongPaths) {
+    Write-Step 'Enabling Windows long path support'
+    Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -Type DWord
+}
+
+# --- 4. Agent package ------------------------------------------------------------
+$alreadyConfigured = Test-Path (Join-Path $AgentDir '.agent')
+
+if ($alreadyConfigured -and -not $Force) {
+    Write-Step "Agent already configured in $AgentDir - nothing to do (use -Force to reconfigure)"
+    Get-Service "vstsagent*" -ErrorAction SilentlyContinue | Format-Table Name, Status, StartType -AutoSize
+    return
+}
+
+if (-not $Pat) {
+    $Pat = ConvertFrom-SecureStringPlain (Read-Host 'PAT (Agent Pools: Read & manage)' -AsSecureString)
+}
+if (-not $Pat) { throw 'A PAT is required.' }
+
+if ($alreadyConfigured -and $Force) {
+    Write-Step 'Removing the existing agent configuration (-Force)'
+    Invoke-Agent -Arguments @('remove', '--unattended', '--auth', 'pat', '--token', $Pat) -Secrets @($Pat)
+}
+
+if (-not (Test-Path (Join-Path $AgentDir 'config.cmd'))) {
+    Write-Step "Preparing agent files in $AgentDir"
+    New-Item -ItemType Directory -Path $AgentDir -Force | Out-Null
+
+    if (-not $AgentZip) {
+        $AgentZip = Join-Path $env:TEMP "vsts-agent-win-x64-$AgentVersion.zip"
+        $url = "https://download.agent.dev.azure.com/agent/$AgentVersion/vsts-agent-win-x64-$AgentVersion.zip"
+        Write-Info "Downloading $url"
+        Invoke-WebRequest -Uri $url -OutFile $AgentZip -UseBasicParsing
+    }
+    if (-not (Test-Path $AgentZip)) { throw "Agent package not found: $AgentZip" }
+
+    Write-Info "Extracting $AgentZip"
+    Unblock-File $AgentZip
+    Expand-Archive -Path $AgentZip -DestinationPath $AgentDir -Force
+}
+
+# --- 5. Configure as a service ---------------------------------------------------
+Write-Step "Registering agent '$AgentName' in pool '$Pool' at $ServerUrl"
+$configArgs = @(
+    '--unattended',
+    '--url', $ServerUrl,
+    '--auth', 'pat', '--token', $Pat,
+    '--pool', $Pool,
+    '--agent', $AgentName,
+    '--work', '_work',
+    '--replace',
+    '--runAsService',
+    '--windowsLogonAccount', $ServiceAccount
+)
+$secrets = @($Pat)
+$plainServicePassword = ConvertFrom-SecureStringPlain $ServicePassword
+if ($plainServicePassword) {
+    $configArgs += @('--windowsLogonPassword', $plainServicePassword)
+    $secrets += $plainServicePassword
+}
+if ($ProxyUrl) { $configArgs += @('--proxyurl', $ProxyUrl) }
+
+Push-Location $AgentDir
+try { Invoke-Agent -Arguments $configArgs -Secrets $secrets }
+finally { Pop-Location }
+
+# --- 6. Result -------------------------------------------------------------------
+Write-Step 'Done'
+Get-Service "vstsagent*" -ErrorAction SilentlyContinue | Format-Table Name, Status, StartType -AutoSize
+Write-Host ''
+Write-Host "Agent '$AgentName' is registered in pool '$Pool'." -ForegroundColor Green
+Write-Host "Node.js/npm are on the machine PATH, so the agent reports them as capabilities (node, npm)."
+Write-Host "If you install or update Node.js later, restart the agent service so it picks up the new PATH."
