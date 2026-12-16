@@ -30,6 +30,7 @@ param(
     [string]$TargetRegistry,
 
     [Parameter(Mandatory, ParameterSetName = 'Folder')]
+    [Alias('Directory')]
     [string]$Folder,
 
     [Parameter(ParameterSetName = 'Folder')]
@@ -82,7 +83,8 @@ function Get-ScopeArgs {
 
 function Get-CommonArgs {
     param([string]$Name)
-    $a = @("--registry=$TargetRegistry") + (Get-ScopeArgs $Name $TargetRegistry)
+    # Todo comando npm leva --no-provenance e --registry=
+    $a = @('--no-provenance', "--registry=$TargetRegistry") + (Get-ScopeArgs $Name $TargetRegistry)
     $a
 }
 
@@ -114,7 +116,7 @@ function Get-TgzManifest {
 
 function Publish-Tgz {
     param([string]$Tgz, [string]$Name, [string]$Version)
-    $npmArgs = @('publish', '--no-provenance', $Tgz) + (Get-CommonArgs $Name)
+    $npmArgs = @('publish', $Tgz) + (Get-CommonArgs $Name)
     if ($Version -match '-') { $npmArgs += @('--tag', $PrereleaseTag) }
 
     if (-not $PSCmdlet.ShouldProcess("$Name@$Version", 'npm publish')) { return }
@@ -243,7 +245,7 @@ try {
                     }
                     # Baixa o .tgz do registry de ORIGEM (SourceRegistry), inclusive para @scope
                     $r = Invoke-Npm (@('pack', "$($p.Name)@$($p.Version)", '--json',
-                                      '--pack-destination', $packDir, "--registry=$SourceRegistry") +
+                                      '--pack-destination', $packDir, '--no-provenance', "--registry=$SourceRegistry") +
                                      (Get-ScopeArgs $p.Name $SourceRegistry))
                     if ($r.ExitCode -ne 0) { throw "npm pack falhou:`n$($r.Output)" }
                     $jsonStart = $r.Output.IndexOf('[')
