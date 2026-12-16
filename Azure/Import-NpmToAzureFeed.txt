@@ -51,7 +51,10 @@ param(
     [string[]]$TgzPath,
 
     # Tag usada em versoes prerelease (ex: 1.0.0-beta.1); o npm exige --tag nesses casos
-    [string]$PrereleaseTag = 'prerelease'
+    [string]$PrereleaseTag = 'prerelease',
+
+    # Tempo maximo (segundos) para cada comando npm antes de desistir
+    [int]$NpmTimeoutSec = 300
 )
 
 $ErrorActionPreference = 'Stop'
@@ -66,11 +69,71 @@ $failures = New-Object System.Collections.Generic.List[string]
 
 #region Helpers ---------------------------------------------------------------
 
+function Write-Step {
+    # Mostra cada passo com horario, para saber onde o processo esta
+    param([string]$Message)
+    Write-Host ("     [{0:HH:mm:ss}] {1}" -f (Get-Date), $Message) -ForegroundColor DarkGray
+}
+
+function Resolve-NpmLauncher {
+    # Chama o npm direto pelo node (npm-cli.js), sem passar pelo npm.ps1 / npm.cmd.
+    # O npm.ps1 pode travar quando a saida e redirecionada dentro de um script.
+    $cmd = Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) {
+        $dir  = Split-Path $cmd.Source
+        $cli  = Join-Path $dir 'node_modules\npm\bin\npm-cli.js'
+        $node = Join-Path $dir 'node.exe'
+        if (-not (Test-Path $node)) {
+            $n = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($n) { $node = $n.Source }
+        }
+        if ((Test-Path $cli) -and (Test-Path $node)) { return @{ File = $node; Prefix = @($cli) } }
+        return @{ File = $cmd.Source; Prefix = @() }
+    }
+    $npm = Get-Command npm -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($npm) { return @{ File = $npm.Source; Prefix = @() } }
+    throw 'npm nao encontrado no PATH.'
+}
+
+function ConvertTo-ArgString {
+    param([string[]]$Items)
+    ($Items | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join ' '
+}
+
 function Invoke-Npm {
     param([string[]]$Arguments)
-    $ErrorActionPreference = 'Continue'   # stderr do npm nao deve virar excecao
-    $out = & npm @Arguments 2>&1 | ForEach-Object { "$_" }
-    [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($out -join "`n") }
+    if (-not $script:NpmLauncher) { $script:NpmLauncher = Resolve-NpmLauncher }
+
+    Write-Step ("npm " + ($Arguments -join ' '))
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $script:NpmLauncher.File
+    $psi.Arguments = ConvertTo-ArgString (@($script:NpmLauncher.Prefix) + $Arguments)
+    $psi.WorkingDirectory = (Get-Location).ProviderPath     # para achar o .npmrc do projeto
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true                      # sem stdin: um prompt nao trava o script
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['NO_UPDATE_NOTIFIER'] = '1'
+    $psi.EnvironmentVariables['npm_config_update_notifier'] = 'false'
+
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $proc = [Diagnostics.Process]::Start($psi)
+    $proc.StandardInput.Close()
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+
+    if (-not $proc.WaitForExit($NpmTimeoutSec * 1000)) {
+        try { $proc.Kill() } catch { }
+        Write-Step "TIMEOUT depois de $NpmTimeoutSec s"
+        return [pscustomobject]@{ ExitCode = -1; Output = "Timeout de $NpmTimeoutSec s: npm $($Arguments -join ' ')" }
+    }
+    $proc.WaitForExit()
+    $output = ($outTask.Result + "`n" + $errTask.Result).Trim()
+    Write-Step ("terminou em {0:N1}s (exit {1})" -f $sw.Elapsed.TotalSeconds, $proc.ExitCode)
+    [pscustomobject]@{ ExitCode = $proc.ExitCode; Output = $output }
 }
 
 function Get-ScopeArgs {
@@ -119,6 +182,7 @@ function Publish-Tgz {
     $npmArgs = @('publish', $Tgz) + (Get-CommonArgs $Name)
     if ($Version -match '-') { $npmArgs += @('--tag', $PrereleaseTag) }
 
+    Write-Step "publicando $Name@$Version"
     if (-not $PSCmdlet.ShouldProcess("$Name@$Version", 'npm publish')) { return }
     $r = Invoke-Npm $npmArgs
     if ($r.ExitCode -eq 0) {
@@ -140,8 +204,10 @@ function Publish-Tgz {
 function Import-Tgz {
     param([string]$Tgz)
     try {
+        Write-Host "-> $([IO.Path]::GetFileName($Tgz))"
+        Write-Step 'lendo package.json de dentro do .tgz (tar)'
         $m = Get-TgzManifest $Tgz
-        Write-Host "-> $($m.Name)@$($m.Version)  ($([IO.Path]::GetFileName($Tgz)))"
+        Write-Step "pacote: $($m.Name)@$($m.Version) - verificando se ja existe no feed"
         if (Test-PackageExists $m.Name $m.Version) {
             Write-Host "  [JA EXISTE] $($m.Name)@$($m.Version)" -ForegroundColor DarkYellow
             $script:stats.JaExistiam++
@@ -200,7 +266,8 @@ function Get-LockPackages {
 #region Execucao --------------------------------------------------------------
 
 try {
-    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { throw 'npm nao encontrado no PATH.' }
+    $script:NpmLauncher = Resolve-NpmLauncher
+    Write-Host "npm via: $($script:NpmLauncher.File) $($script:NpmLauncher.Prefix)" -ForegroundColor DarkGray
     if (-not (Get-Command tar -ErrorAction SilentlyContinue)) { throw 'tar nao encontrado no PATH.' }
 
     Write-Host "Feed destino : $TargetRegistry" -ForegroundColor Cyan
@@ -238,11 +305,13 @@ try {
                 $i++
                 Write-Host "-> [$i/$($pkgs.Count)] $($p.Name)@$($p.Version)"
                 try {
+                    Write-Step 'verificando se ja existe no feed'
                     if (Test-PackageExists $p.Name $p.Version) {
                         Write-Host "  [JA EXISTE] $($p.Name)@$($p.Version)" -ForegroundColor DarkYellow
                         $stats.JaExistiam++
                         continue
                     }
+                    Write-Step "nao existe - baixando de $SourceRegistry"
                     # Baixa o .tgz do registry de ORIGEM (SourceRegistry), inclusive para @scope
                     $r = Invoke-Npm (@('pack', "$($p.Name)@$($p.Version)", '--json',
                                       '--pack-destination', $packDir, '--no-provenance', "--registry=$SourceRegistry") +
