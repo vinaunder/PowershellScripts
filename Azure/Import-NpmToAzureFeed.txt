@@ -12,20 +12,25 @@
 .EXEMPLOS
     $feed = "https://pkgs.dev.azure.com/MinhaOrg/MeuProjeto/_packaging/MeuFeed/npm/registry/"
 
-    .\Import-NpmToAzureFeed.ps1 -Registry $feed -Folder C:\libs -Recurse
-    .\Import-NpmToAzureFeed.ps1 -Registry $feed -PackageLock .\package-lock.json
-    .\Import-NpmToAzureFeed.ps1 -Registry $feed -TgzPath C:\libs\minha-lib-1.2.3.tgz
+    .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -Folder C:\libs -Recurse
+    .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -PackageLock .\package-lock.json
+    .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -TgzPath C:\libs\minha-lib-1.2.3.tgz
 
     # Com PAT (escopo Packaging: Read & write), sem precisar de .npmrc configurado:
-    .\Import-NpmToAzureFeed.ps1 -Registry $feed -Folder C:\libs -Pat $env:AZDO_PAT
+    .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -Folder C:\libs -Pat $env:AZDO_PAT
+
+    # package-lock baixando de outro registry de origem (padrao: https://registry.npmjs.org/):
+    .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -PackageLock .\package-lock.json -SourceRegistry https://registry.npmjs.org/
 
     # Simulacao (nao publica nada):
-    .\Import-NpmToAzureFeed.ps1 -Registry $feed -PackageLock .\package-lock.json -WhatIf
+    .\Import-NpmToAzureFeed.ps1 -TargetRegistry $feed -PackageLock .\package-lock.json -WhatIf
 #>
 [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Tgz')]
 param(
+    # URL do SEU feed (destino), ex: https://pkgs.dev.azure.com/Org/Proj/_packaging/Feed/npm/registry/
     [Parameter(Mandatory)]
-    [string]$Registry,
+    [Alias('Registry')]
+    [string]$TargetRegistry,
 
     [Parameter(Mandatory, ParameterSetName = 'Folder')]
     [string]$Folder,
@@ -36,7 +41,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Lock')]
     [string]$PackageLock,
 
-    # Registry de onde os pacotes do package-lock serao baixados
+    # Registry de ORIGEM de onde os pacotes do package-lock serao baixados (padrao: npmjs)
     [Parameter(ParameterSetName = 'Lock')]
     [string]$SourceRegistry = 'https://registry.npmjs.org/',
 
@@ -55,7 +60,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $Registry.EndsWith('/')) { $Registry += '/' }
+if (-not $TargetRegistry.EndsWith('/')) { $TargetRegistry += '/' }
+if (-not $SourceRegistry.EndsWith('/')) { $SourceRegistry += '/' }
 
 $workDir = Join-Path ([IO.Path]::GetTempPath()) ("npm-import-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $workDir | Out-Null
@@ -72,19 +78,28 @@ function Invoke-Npm {
     [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($out -join "`n") }
 }
 
+function Get-ScopeArgs {
+    # Forca o registry tambem para pacotes com escopo (@scope/x), ignorando
+    # mapeamentos "@scope:registry=..." que existam no seu .npmrc
+    param([string]$Name, [string]$Url)
+    if ($Name -match '^(@[^/]+)/') { return @("--$($Matches[1]):registry=$Url") }
+    @()
+}
+
 function Get-CommonArgs {
-    $a = @('--registry', $Registry)
+    param([string]$Name)
+    $a = @('--registry', $TargetRegistry) + (Get-ScopeArgs $Name $TargetRegistry)
     if ($script:UserConfig) { $a += @('--userconfig', $script:UserConfig) }
     $a
 }
 
 function New-TempNpmrc {
     # Cria um .npmrc temporario com o PAT no formato exigido pelo Azure Artifacts
-    $uri = [Uri]$Registry
+    $uri = [Uri]$TargetRegistry
     $path = $uri.AbsolutePath                         # /Org/Proj/_packaging/Feed/npm/registry/
     $base = $path -replace 'registry/$', ''           # /Org/Proj/_packaging/Feed/npm/
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Pat))
-    $lines = @("registry=$Registry", "always-auth=true")
+    $lines = @("registry=$TargetRegistry", "always-auth=true")
     foreach ($p in @($path, $base)) {
         $prefix = "//$($uri.Host)$p"
         $lines += "${prefix}:username=azdo"
@@ -98,7 +113,7 @@ function New-TempNpmrc {
 
 function Test-PackageExists {
     param([string]$Name, [string]$Version)
-    $r = Invoke-Npm (@('view', "$Name@$Version", 'version', '--json') + (Get-CommonArgs))
+    $r = Invoke-Npm (@('view', "$Name@$Version", 'version', '--json') + (Get-CommonArgs $Name))
     if ($r.ExitCode -eq 0 -and $r.Output.Trim()) { return $true }
     if ($r.Output -match 'E404|404 Not Found|is not in this registry|No match found') { return $false }
     if ($r.ExitCode -eq 0) { return $false }      # versao inexistente: saida vazia
@@ -124,7 +139,7 @@ function Get-TgzManifest {
 
 function Publish-Tgz {
     param([string]$Tgz, [string]$Name, [string]$Version)
-    $npmArgs = @('publish', $Tgz) + (Get-CommonArgs)
+    $npmArgs = @('publish', $Tgz) + (Get-CommonArgs $Name)
     if ($Version -match '-') { $npmArgs += @('--tag', $PrereleaseTag) }
 
     if (-not $PSCmdlet.ShouldProcess("$Name@$Version", 'npm publish')) { return }
@@ -212,7 +227,9 @@ try {
     if (-not (Get-Command tar -ErrorAction SilentlyContinue)) { throw 'tar nao encontrado no PATH.' }
     if ($Pat) { $script:UserConfig = New-TempNpmrc }
 
-    Write-Host "Feed destino: $Registry`n" -ForegroundColor Cyan
+    Write-Host "Feed destino : $TargetRegistry" -ForegroundColor Cyan
+    if ($PSCmdlet.ParameterSetName -eq 'Lock') { Write-Host "Origem (pack): $SourceRegistry" -ForegroundColor Cyan }
+    Write-Host ""
 
     switch ($PSCmdlet.ParameterSetName) {
 
@@ -251,8 +268,9 @@ try {
                         continue
                     }
                     # Baixa o .tgz do registry de origem (sem o userconfig do feed)
-                    $r = Invoke-Npm @('pack', "$($p.Name)@$($p.Version)", '--json',
-                                      '--pack-destination', $packDir, '--registry', $SourceRegistry)
+                    $r = Invoke-Npm (@('pack', "$($p.Name)@$($p.Version)", '--json',
+                                      '--pack-destination', $packDir, '--registry', $SourceRegistry) +
+                                     (Get-ScopeArgs $p.Name $SourceRegistry))
                     if ($r.ExitCode -ne 0) { throw "npm pack falhou:`n$($r.Output)" }
                     $jsonStart = $r.Output.IndexOf('[')
                     $fileName = ($r.Output.Substring($jsonStart) | ConvertFrom-Json)[0].filename
