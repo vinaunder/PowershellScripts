@@ -267,7 +267,7 @@ try {
                         $stats.JaExistiam++
                         continue
                     }
-                    # Baixa o .tgz do registry de origem (sem o userconfig do feed)
+                    # Baixa o .tgz do registry de ORIGEM (SourceRegistry), inclusive para @scope
                     $r = Invoke-Npm (@('pack', "$($p.Name)@$($p.Version)", '--json',
                                       '--pack-destination', $packDir, '--registry', $SourceRegistry) +
                                      (Get-ScopeArgs $p.Name $SourceRegistry))
