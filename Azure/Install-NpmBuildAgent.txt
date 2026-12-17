@@ -5,7 +5,8 @@
 .DESCRIPTION
     Steps:
     1) Checks it is running as Administrator
-    2) Installs Node.js if it is missing (from a local .msi or downloaded from nodejs.org)
+    2) Installs Node.js if it is missing, from the portable .zip (local file or downloaded from nodejs.org),
+       extracted to -NodeDir and added to the machine PATH
     3) Optionally enables Windows long paths (node_modules can exceed 260 characters)
     4) Extracts the agent package (local .zip or downloaded)
     5) Configures the agent unattended with a PAT and installs it as a Windows service
@@ -20,7 +21,7 @@
         -ServerUrl "https://myserver/MyCollection" `
         -Pool "NpmBuild" `
         -AgentZip "C:\install\vsts-agent-win-x64-4.260.0.zip" `
-        -NodeMsi "C:\install\node-v22.12.0-x64.msi"
+        -NodeZip "C:\install\node-v22.12.0-win-x64.zip"
 
 .EXAMPLE
     # Download the agent and Node.js from the internet, run the service as a domain account
@@ -60,9 +61,13 @@ param(
     [string]$ServiceAccount = 'NT AUTHORITY\NETWORK SERVICE',
     [SecureString]$ServicePassword,
 
-    # Node.js: local .msi or version to download. If neither is given and node is missing, the script stops.
-    [string]$NodeMsi,
+    # Node.js portable zip (node-vX.Y.Z-win-x64.zip) or version to download from nodejs.org.
+    # Used only when node is not installed yet. If neither is given and node is missing, the script stops.
+    [string]$NodeZip,
     [string]$NodeVersion,
+
+    # Folder the Node.js zip is extracted to (added to the machine PATH). Keep it without spaces.
+    [string]$NodeDir = 'C:\tools\nodejs',
 
     # Enable Windows long path support (recommended for node_modules)
     [switch]$SkipLongPaths,
@@ -113,30 +118,52 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 if ($AgentDir -match '\s') { throw "AgentDir must not contain spaces: $AgentDir" }
+if ($NodeDir -match '\s') { throw "NodeDir must not contain spaces: $NodeDir" }
 $ServerUrl = $ServerUrl.TrimEnd('/')
 
-# --- 2. Node.js ----------------------------------------------------------------
+# --- 2. Node.js (portable .zip) ---------------------------------------------------
 Write-Step 'Checking Node.js'
 Update-SessionPath
 $node = Get-Command node -ErrorAction SilentlyContinue
 if (-not $node) {
-    if (-not $NodeMsi -and $NodeVersion) {
-        $NodeMsi = Join-Path $env:TEMP "node-v$NodeVersion-x64.msi"
-        $url = "https://nodejs.org/dist/v$NodeVersion/node-v$NodeVersion-x64.msi"
+    if (-not $NodeZip -and $NodeVersion) {
+        $NodeZip = Join-Path $env:TEMP "node-v$NodeVersion-win-x64.zip"
+        $url = "https://nodejs.org/dist/v$NodeVersion/node-v$NodeVersion-win-x64.zip"
         Write-Info "Downloading $url"
-        Invoke-WebRequest -Uri $url -OutFile $NodeMsi -UseBasicParsing
+        Invoke-WebRequest -Uri $url -OutFile $NodeZip -UseBasicParsing
     }
-    if (-not $NodeMsi) {
-        throw 'Node.js is not installed. Pass -NodeMsi <path to .msi> or -NodeVersion <x.y.z>.'
+    if (-not $NodeZip) {
+        throw 'Node.js is not installed. Pass -NodeZip <path to node-vX.Y.Z-win-x64.zip> or -NodeVersion <x.y.z>.'
     }
-    if (-not (Test-Path $NodeMsi)) { throw "Node.js installer not found: $NodeMsi" }
+    if (-not (Test-Path $NodeZip)) { throw "Node.js zip not found: $NodeZip" }
 
-    Write-Info "Installing $NodeMsi"
-    $p = Start-Process msiexec.exe -ArgumentList @('/i', "`"$NodeMsi`"", '/qn', '/norestart') -Wait -PassThru
-    if ($p.ExitCode -notin 0, 3010) { throw "Node.js install failed (msiexec exit code $($p.ExitCode))" }
+    # The zip contains one root folder (node-vX.Y.Z-win-x64); its contents go straight into $NodeDir
+    Write-Info "Extracting $NodeZip to $NodeDir"
+    Unblock-File $NodeZip
+    $tmp = Join-Path $env:TEMP ("node-extract-" + [guid]::NewGuid().ToString('N'))
+    Expand-Archive -Path $NodeZip -DestinationPath $tmp -Force
+    $root = Get-ChildItem $tmp -Directory | Select-Object -First 1
+    $src = if ($root -and (Test-Path (Join-Path $root.FullName 'node.exe'))) { $root.FullName } else { $tmp }
+    if (-not (Test-Path (Join-Path $src 'node.exe'))) { throw "node.exe not found inside $NodeZip" }
+    New-Item -ItemType Directory -Path $NodeDir -Force | Out-Null
+    Copy-Item -Path (Join-Path $src '*') -Destination $NodeDir -Recurse -Force
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+
+    # Add $NodeDir to the MACHINE PATH, so the agent service (any account) finds node/npm
+    # (read/write the raw registry value so entries like %SystemRoot% are kept as they are)
+    $envKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+    $machinePath = (Get-Item $envKey).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    $parts = $machinePath -split ';' | Where-Object { $_ }
+    if ($parts -notcontains $NodeDir.TrimEnd('\')) {
+        Write-Info "Adding $NodeDir to the machine PATH"
+        Set-ItemProperty -Path $envKey -Name Path -Value (($parts + $NodeDir.TrimEnd('\')) -join ';') -Type ExpandString
+    }
     Update-SessionPath
     $node = Get-Command node -ErrorAction SilentlyContinue
-    if (-not $node) { throw 'Node.js was installed but node.exe is still not on PATH.' }
+    if (-not $node) { throw "Node.js was extracted to $NodeDir but node.exe is still not on PATH." }
+}
+else {
+    Write-Info "Node.js already installed: $($node.Source)"
 }
 Write-Info "node $(& node -v)   npm $(& npm.cmd -v)"
 
@@ -213,4 +240,5 @@ Get-Service "vstsagent*" -ErrorAction SilentlyContinue | Format-Table Name, Stat
 Write-Host ''
 Write-Host "Agent '$AgentName' is registered in pool '$Pool'." -ForegroundColor Green
 Write-Host "Node.js/npm are on the machine PATH, so the agent reports them as capabilities (node, npm)."
-Write-Host "If you install or update Node.js later, restart the agent service so it picks up the new PATH."
+Write-Host "The agent saved the current PATH (with Node.js) in $AgentDir\.path and uses it for every job."
+Write-Host "If you move or update Node.js later, update that file (or rerun with -Force) and restart the agent service."
